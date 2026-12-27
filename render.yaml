@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: mk-family-ai-demo
+    runtime: python
+    buildCommand: python -m compileall -q .
+    startCommand: python server.py
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: OPEN_BROWSER
+        value: "0"
+      - key: ADMIN_TOKEN
+        generateValue: true
