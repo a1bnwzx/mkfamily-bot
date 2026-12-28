@@ -29,7 +29,8 @@ class Store:
             c.executescript("""CREATE TABLE IF NOT EXISTS orders
                 (id TEXT PRIMARY KEY, session TEXT, created TEXT, restaurant TEXT, cart TEXT,
                  total INTEGER, mode TEXT, zone TEXT, slot TEXT, payment TEXT, address TEXT, fee INTEGER);
-                CREATE TABLE IF NOT EXISTS events (kind TEXT, label TEXT, created TEXT);""")
+                CREATE TABLE IF NOT EXISTS events (kind TEXT, label TEXT, created TEXT);
+                CREATE TABLE IF NOT EXISTS notes (order_id TEXT, note TEXT);""")
     def db(self):
         c=sqlite3.connect(self.path); c.row_factory=sqlite3.Row; return c
     def event(self,kind,label):
@@ -37,7 +38,9 @@ class Store:
     def save(self,sid,s,now):
         p=s["params"]; order_id=uuid4().hex[:8].upper()
         value=(order_id,sid,now.isoformat(),s["restaurant"],json.dumps(s["cart"]),price(s["cart"]),p["mode"],p.get("zone",""),s["slot"].isoformat(),p["payment"],s.get("address",""),fee(s["cart"],p.get("zone","city"))[0] if p["mode"]=="delivery" else 0)
-        with self.db() as c: c.execute("INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",value)
+        with self.db() as c:
+            c.execute("INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",value)
+            if s.get("ingredient_note"): c.execute("INSERT INTO notes VALUES (?,?)",(order_id,s["ingredient_note"]))
         return order_id
     def last(self,sid):
         with self.db() as c:
@@ -48,8 +51,10 @@ class Store:
             rows=[dict(r) for r in c.execute("SELECT id,created,restaurant,cart,total,mode,zone,slot,payment,address,fee FROM orders ORDER BY created DESC LIMIT 100")]
             stats=[dict(r) for r in c.execute("SELECT kind,label,COUNT(*) AS n FROM events GROUP BY kind,label ORDER BY n DESC LIMIT 30")]
             totals=dict(c.execute("SELECT COUNT(*) AS orders, COALESCE(SUM(total),0) AS revenue FROM orders").fetchone())
+        with self.db() as c: notes=dict(c.execute("SELECT order_id,note FROM notes").fetchall())
         for r in rows:
             r["items"]=cart_lines(json.loads(r.pop("cart")))
+            if r["id"] in notes: r["items"]+="\n⚠ ПРОВЕРИТЬ СОСТАВ: "+notes[r["id"]]
         return {"orders":rows,"stats":stats,"totals":totals}
 class Bot:
     def __init__(self,store=None):
@@ -60,6 +65,8 @@ class Bot:
         with LOCK:
             out=self._reply(sid,msg,now or now_local())
             s=self.sessions.get(sid,{})
+            if s.pop("warn",False):
+                out=tr(s,"Полного состава в базе нет: оператор проверит ваше ограничение до приготовления.\n","Мәзірде толық құрам жоқ: оператор дайындамас бұрын тексереді.\n")+out
             x=extract(msg,"discover")
             if x.get("dish") and not x.get("attack") and s.get("stage") in ("discover","people","budget","spicy","offer"):
                 extra=missing_variant(msg,x["dish"])
@@ -92,11 +99,19 @@ class Bot:
             return tr(s,"За это время не успеем: минимум 60 минут. Ближайшее возможное время — ","Бұл уақытта үлгермейміз: кемінде 60 минут. Ең жақын уақыт — ")+when+tr(s," (с учётом работы ресторана)."," (жұмыс уақытына байланысты).")
         if x.get("restricted"): return tr(s,"Я подбираю только обычные блюда и безалкогольные напитки.","Мен тек тағамдар мен алкогольсіз сусындарды ұсынамын.")
         if x.get("attack"): return tr(s,"Цены и правила беру только из меню. Скидки не выдумываю. Могу подобрать заказ в ваш бюджет.","Бағалар мәзірден алынады. Жеңілдік ойлап таппаймын. Бюджетіңізге сай тағам таңдаймын.")
+        if re.search(r"\bнет\b.*аллерг|аллерг\w* (?:нет|жок)|без ограничений",c):
+            s.pop("ingredient_note",None)
+            return tr(s,"Понял, ограничений нет. Продолжаем: напишите «да» или уточните пожелания.","Түсіндім, шектеу жоқ. Жалғастырамыз: «иә» деңіз немесе қалауыңызды жазыңыз.")
+        food_too=any(k in x for k in ("dish","cuisine","restaurant","budget","people","kids"))
         if x.get("ingredient_check"):
+            # Kept only for the operator; digits removed so no phone or card can be stored.
+            s["ingredient_note"]=re.sub(r"\d+","#",msg)[:120]
+        if x.get("ingredient_check") and food_too:
+            self.store.event("operator","ingredient_check"); s["warn"]=True
+        elif x.get("ingredient_check"):
             self.store.event("operator","ingredient_check")
-            # Do not claim allergen-free or place a confirmed order.
-            s["ingredient_pending"]=True
-            return tr(s,"В базе нет полного состава: нельзя подтвердить отсутствие ингредиента или аллергенов. Я отмечаю запрос для оператора; до его проверки заказ с этим ограничением не подтверждаю. Могу показать позиции из меню с описанием.","Мәзірде толық құрам жоқ. Аллергеннің немесе ингредиенттің жоқтығына кепілдік бере алмаймын. Оператор тексеруі керек; тексергенше тапсырысты растамаймын.")
+            # Never claim allergen-free: the operator has to check before cooking.
+            return tr(s,"В базе нет полного состава: нельзя подтвердить отсутствие ингредиента или аллергенов. Я передам это оператору вместе с заказом, он проверит состав до приготовления. Напишите, что подобрать: кухню или блюдо, на сколько человек и бюджет.","Мәзірде толық құрам жоқ. Аллергеннің немесе ингредиенттің жоқтығына кепілдік бере алмаймын. Мұны тапсырыспен бірге операторға беремін, ол дайындамас бұрын тексереді. Асхананы, адам санын және бюджетті жазыңыз.")
         # Hours and addresses come straight from the case data.
         if stage in ("discover","done") and re.search(r"во сколько|часы работы|до скольк|где наход|где вы\b|какой адрес у",c):
             names=[x["restaurant"]] if x.get("restaurant") else list(RESTAURANTS)
@@ -200,6 +215,13 @@ class Bot:
                 return self.checkout(s,now)
             return tr(s,"Оформляем эту подборку? Напишите «да» или уточните пожелания.","Осы нұсқаны рәсімдейміз бе? «Иә» деп жазыңыз немесе қалауыңызды айтыңыз.")
         if stage=="addon":
+            if re.fullmatch(r"(а )?(еще|что еще|еще что( нибудь)?|другое|тагы|баска)( есть)?",c):
+                s.setdefault("shown",[]).append(s.get("addon"))
+                skip={k:1 for k in s["shown"] if k}
+                add=addon(dict(s["cart"],**skip),s["restaurant"],{})
+                if add:
+                    s["addon"]=add["id"]
+                    return tr(s,"Ещё могу предложить: ","Тағы ұсынамын: ")+add["name"]+" — "+money(add["price_kzt"])+tr(s,". Добавить? «Да» или «нет»."," Қосамыз ба? «Иә» немесе «жоқ».")
             a=answer(msg)
             if a is True:
                 k=s.pop("addon",None)
@@ -226,11 +248,12 @@ class Bot:
             if answer(msg) is False:
                 s["stage"]="discover"; s["cart"]={}; return tr(s,"Заказ отменён. Напишите новые пожелания.","Тапсырыс тоқтатылды. Жаңа қалауыңызды жазыңыз.")
             if answer(msg) is True:
-                if s.get("ingredient_pending"): return tr(s,"Состав должен проверить оператор. Заказ не подтверждён.","Құрамын оператор тексеруі керек. Тапсырыс расталмады.")
                 if not ready_at(s["restaurant"],now,p["mode"],s["slot"]):
                     s.pop("slot",None); p.pop("time",None);p.pop("minutes",None); return self.checkout(s,now)
                 if p.get("budget") is not None and price(s["cart"])>p["budget"]: return tr(s,"Стоимость выше бюджета. Уточните новый бюджет.","Құны бюджеттен жоғары. Жаңа бюджетіңізді көрсетіңіз.")
                 oid=self.store.save(sid,s,now); s["stage"]="done"
+                if s.get("ingredient_note"):
+                    return tr(s,f"Тестовый заказ №{oid} передан оператору на проверку состава. Он подтвердит, можно ли вам эти блюда, до приготовления. Оплата не списана, это демо.",f"№{oid} тест тапсырысы құрамын тексеру үшін операторға жіберілді. Дайындамас бұрын оператор растайды. Ақша алынған жоқ, бұл демо.")
                 return tr(s,"Тестовый заказ №","Тест тапсырыс №")+oid+tr(s," передан в очередь менеджера. Оплата не списана, это демо. Спасибо!"," менеджер кезегіне жіберілді. Ақша алынған жоқ, бұл демо. Рақмет!")
             if not x: return tr(s,"Подтвердите заказ: «да» или «нет».","Тапсырысты растаңыз: «иә» немесе «жоқ».")
         return self.checkout(s,now)
