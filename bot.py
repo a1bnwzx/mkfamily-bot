@@ -430,7 +430,6 @@ class Bot:
             if answer(msg) is True:
                 if not ready_all(s["cart"],now,p["mode"],s["slot"]):
                     s.pop("slot",None); p.pop("time",None);p.pop("minutes",None); return self.checkout(s,now)
-                if p.get("budget") is not None and price(s["cart"])>p["budget"]: return tr(s,"Стоимость выше бюджета. Уточните новый бюджет.","Құны бюджеттен жоғары. Жаңа бюджетіңізді көрсетіңіз.")
                 oid=self.store.save(sid,s,now); s["stage"]="done"
                 if s.get("ingredient_note"):
                     return tr(s,f"Тестовый заказ №{oid} передан оператору на проверку состава. Он подтвердит, можно ли вам эти блюда, до приготовления. Оплата не списана, это демо.",f"№{oid} тест тапсырысы құрамын тексеру үшін операторға жіберілді. Дайындамас бұрын оператор растайды. Ақша алынған жоқ, бұл демо.")
@@ -773,6 +772,8 @@ class Bot:
         if p.get("budget") is not None and p["mode"]=="delivery" and price(s["cart"])+fee_total(s["cart"],p["zone"])>p["budget"]:
             warning=tr(s,"С доставкой сумма выходит за бюджет блюд; подтвердите явно или выберите самовывоз.","Жеткізумен жалпы сома бюджеттен асады; нақты растаңыз немесе өзіңіз алып кетіңіз.")
         else: warning=""
+        if p.get("budget") is not None and price(s["cart"])>p["budget"]:
+            warning=tr(s,f"Это выше вашего бюджета {money(p['budget'])} на {money(price(s['cart'])-p['budget'])}. Ответ «да» подтверждает эту сумму.",f"Бұл бюджетіңізден {money(price(s['cart'])-p['budget'])} артық. «Иә» десеңіз, осы соманы растайсыз.")
         s["stage"]="confirm"
         mode_info=("\n"+s.get("branch","")) if p["mode"]=="pickup" else "\nTEST ADDRESS 01"
         return tr(s,"Проверьте тестовый заказ:","Тест тапсырысты тексеріңіз:")+"\n"+cart_summary(s)+mode_info+"\n"+tr(s,"Время: ","Уақыты: ")+fmt_time(s["slot"],now,s["lang"])+"\n"+tr(s,"Оплата: ","Төлем: ")+tr(s,"карта" if p["payment"]=="card" else "наличные","карта" if p["payment"]=="card" else "қолма-қол")+"\n"+(warning+"\n" if warning else "")+tr(s,"Итоговую цену уточняет оператор. Подтверждаете?","Соңғы бағаны оператор нақтылайды. Растайсыз ба?")
