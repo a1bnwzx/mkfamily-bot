@@ -28,7 +28,7 @@ RESTAURANTS = {
  "Taksim Fast Food": ("taksim", "таксим","таксима"),
  "Wok Point": ("wok point", "wokpoint", "вок поинт", "вок пойнт"),
  "Friday": ("friday", "фрайдей", "фрайди"),
- "NAN Cakes&Bakes": ("nan cakes", "nan", "нан кейкс", "нан бейкс"),
+ "NAN Cakes&Bakes": ("nan cakes", "nan", "нан кейкс", "нан бейкс", "из нан", "в нане", "нане"),
  "Afsona Family": ("afsona family", "афсона фэмили", "афсона фамили", "афсона family", "афсона фемили"),
  "AFSONA": ("afsona", "афсона", "афсоны"),
  "Sarqyt": ("sarqyt", "саркыт", "сарқыт", "саркыта"),
@@ -65,7 +65,7 @@ def extract(text, expecting=None):
         if 0<amount<=10000000 and not re.match(r"\s*(чел|человек|адам|персон|гост|минут|час|:)",tail) and not (amount<=30 and not unit):
             out["budget"]=amount
             break
-    p=re.search(r"(?:на\s*|нас\s*|биз\s*|бизге\s*)?(\d{1,2})\s*(?:чел\w*|адам\w*|персон\w*|гост\w*)",s)
+    p=re.search(r"(?:на\s*|нас\s*|биз\s*|бизге\s*)?(\d{1,2})\s*(?:чел\w*|адам\w*|персон\w*|гост\w*|дет(?:ей|и|ок)\b|реб[её]н\w*|бала\b)",s)
     if not p: p=re.search(r"\b(?:нас|биз)\s+(\d{1,2})\b",s)
     if not p and expecting=="people": p=re.fullmatch(r"\s*(\d{1,2})\s*",s)
     if p and 1<=int(p.group(1))<=50: out["people"]=int(p.group(1))
@@ -73,6 +73,14 @@ def extract(text, expecting=None):
         for word,num in sorted(NUM.items(),key=lambda v:-len(v[0])):
             if re.search(r"\b"+word+r"\b",s) and (word in ("двое","двоих","трое","троих","четверых","пятерых","шестерых") or expecting=="people" or re.search(r"\b"+word+r"\s*(?:адам\w*|чел\w*|персон\w*|гост\w*)",s) or re.search(r"\b(?:нас|на|биз)\s+"+word+r"\b",s)):
                 out["people"]=num; break
+    if expecting in ("people","budget"):
+        # "3, 9000" answers both questions at once.
+        small=[int(n) for n in re.findall(r"(?<!\d)\d{1,2}(?!\d)",s) if 1<=int(n)<=50]
+        big=[int(n) for n in re.findall(r"(?<!\d)\d{3,7}(?!\d)",s)]
+        if small: out.setdefault("people",small[0])
+        if big: out.setdefault("budget",big[0])
+    for meal,pattern in (("breakfast",r"завтрак|тангы ас"),("lunch",r"\bобед|тускi ас|туски ас"),("dinner",r"\bужин|кешки ас"),("snack",r"перекус")):
+        if re.search(pattern,s): out["meal"]=meal; break
     if re.search(r"без остр|не\s*остр|острое емес|ащы емес|ашы емес|ащы болмасын|ашы болмасын",s): out["spicy"]=False
     elif re.search(r"\b(острое|острого|острый|ащы|ашы)\b",s): out["spicy"]=True
     elif expecting=="spicy" and (answer(s) is not None): out["spicy"]=answer(s)
@@ -114,11 +122,11 @@ def extract(text, expecting=None):
         q=s
         for w,num in words.items(): q=re.sub(r"\b"+w+r"\b",str(num),q)
         h=re.search(r"через\s*(\d)?\s*час",q)
-        m=re.fullmatch(r"\s*(?:(?:к|в|на|сагат)\s*)?(\d{1,2})\s*(?:час\w*)?\s*(вечера|утра|дня|ночи)?\s*",q)
+        m=re.fullmatch(r"\s*(?:(?:к|в|на|сагат)\s*)?(\d{1,2})\s*(?:час\w*)?\s*(вечер\w*|утра|дня|ночи)?\s*",q)
         if h: out["minutes"]=int(h.group(1) or 1)*60
         elif m and int(m.group(1))<24:
             hh=int(m.group(1))
-            if m.group(2) in ("вечера","дня") and hh<12: hh+=12
+            if (m.group(2) or "").startswith(("вечер","дня")) and hh<12: hh+=12
             out["time"]=f"{hh:02d}:00"
     if expecting=="time" and re.search(r"ближ|скор|сейчас|казир|быстр|тезирек|любое|без разницы",s): out["nearest"]=True
     if re.search(r"\b(наличн\w*|наличка|колма\s*кол)\b",s): out["payment"]="cash"
@@ -128,7 +136,8 @@ def extract(text, expecting=None):
     else:
         t=re.search(r"(?:к|в|сағат|сагат)\s*([0-9]{1,2})\s*(?:час|сагат)?\b",s)
         if t and int(t.group(1))<24: out["time"]=f"{int(t.group(1)):02d}:00"
-    if out.get("time") and re.search(r"вечера|кешк",s) and int(out["time"][:2])<12: out["time"]=f"{int(out['time'][:2])+12:02d}{out['time'][2:]}"
+    if out.get("time") and re.search(r"вечер|кешк",s) and int(out["time"][:2])<12: out["time"]=f"{int(out['time'][:2])+12:02d}{out['time'][2:]}"
+    if re.search(r"\b(?:утра|ночи|тангы|тунги)\b",s): out["am"]=True
     t=re.search(r"через\s*(\d{1,3})\s*мин",s)
     if t: out["minutes"]=int(t.group(1))
     elif re.search(r"через\s*пол\s*часа",s): out["minutes"]=30

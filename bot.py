@@ -22,6 +22,39 @@ def cart_summary(s):
         delivery=tr(s,"Самовывоз","Өзі алып кету")
         amount=tr(s,"Итого: ","Барлығы: ")+money(price(cart))
     return f"{rest}\n{cart_lines(cart)}\n{tr(s,'Блюда','Тағамдар')}: {money(price(cart))}\n{delivery}\n{amount}"
+SUBJECT=("dish","cuisine","restaurant","exact","kids","meal")
+EXTRA_DISHES={"кола":r"\bкол[ауы]\b","айран":r"\bайран","чай":r"\bча[йюя]\b","компот":r"\bкомпот"}
+def mask(text): return re.sub(r"\d(?:[\s()+-]*\d){5,}","#",text)[:120]
+def forget_old(p,x):
+    """A new food wish must not keep yesterday's filters (kids menu, cuisine...)."""
+    drop=[]
+    if "dish" in x: drop=["cuisine","restaurant","exact","modifier","kids","meal","protein"]
+    elif "cuisine" in x or "kids" in x or "meal" in x: drop=["dish","cuisine","restaurant","exact","modifier","kids","meal","protein"]
+    elif "restaurant" in x: drop=["cuisine","exact","modifier","kids","meal"]
+    elif "people" in x and "budget" in x: drop=["dish","cuisine","restaurant","exact","modifier","kids","meal","protein","spicy"]
+    if drop:
+        for k in drop+["skip"]+([] if "spicy" in x else ["spicy"]):
+            if k not in x: p.pop(k,None)
+def find_items(dish,rest,p):
+    out=[]
+    for i in MENU:
+        if rest and i["restaurant"]!=rest: continue
+        if i["category"]=="Детское меню" and not p.get("kids"): continue
+        if dish in EXTRA_DISHES:
+            if not re.search(EXTRA_DISHES[dish],norm(i["name"])): continue
+        elif not matches(i,dish): continue
+        if not eligible(i,{k:p[k] for k in ("spicy","exclude") if k in p}): continue
+        out.append(i)
+    # Real mains first: a sauce or snack should not stand in for the dish.
+    return sorted(out,key=lambda i:("онигири" in norm(i["name"]),i["price_kzt"],i["id"]))
+def wanted_dishes(msg):
+    found={}
+    for part in re.split(r"\s+и\s+|\s+плюс\s+|\s*,\s*|\s+а еще\s+|\s+еще\s+",msg.lower()):
+        y=extract(part,"discover"); d=y.get("dish")
+        if not d:
+            d=next((k for k,v in EXTRA_DISHES.items() if re.search(v,norm(part))),None)
+        if d: found.setdefault(d,y.get("restaurant"))
+    return found
 class Store:
     def __init__(self,path=DB):
         self.path=path
@@ -49,13 +82,21 @@ class Store:
     def dashboard(self):
         with self.db() as c:
             rows=[dict(r) for r in c.execute("SELECT id,created,restaurant,cart,total,mode,zone,slot,payment,address,fee FROM orders ORDER BY created DESC LIMIT 100")]
-            stats=[dict(r) for r in c.execute("SELECT kind,label,COUNT(*) AS n FROM events GROUP BY kind,label ORDER BY n DESC LIMIT 30")]
+            stats=[dict(r) for r in c.execute("SELECT kind,label,COUNT(*) AS n FROM events WHERE kind!='unknown' GROUP BY kind,label ORDER BY n DESC LIMIT 30")]
+            unknown=[dict(r) for r in c.execute("SELECT label,created FROM events WHERE kind='unknown' ORDER BY created DESC LIMIT 20")]
+            tops={}
+            for key,days in (("top_week",7),("top_month",30)):
+                since=(now_local()-timedelta(days=days)).isoformat(); n=Counter()
+                for r in c.execute("SELECT cart FROM orders WHERE created>=?",(since,)):
+                    n.update(json.loads(r["cart"]))
+                tops[key]=[{"name":ITEMS[k]["name"],"restaurant":ITEMS[k]["restaurant"],"n":v} for k,v in n.most_common(5) if k in ITEMS]
             totals=dict(c.execute("SELECT COUNT(*) AS orders, COALESCE(SUM(total),0) AS revenue FROM orders").fetchone())
         with self.db() as c: notes=dict(c.execute("SELECT order_id,note FROM notes").fetchall())
         for r in rows:
             r["items"]=cart_lines(json.loads(r.pop("cart")))
             if r["id"] in notes: r["items"]+="\n⚠ ПРОВЕРИТЬ СОСТАВ: "+notes[r["id"]]
-        return {"orders":rows,"stats":stats,"totals":totals}
+        totals["average"]=totals["revenue"]//totals["orders"] if totals["orders"] else 0
+        return {"orders":rows,"stats":stats,"totals":totals,"unknown":unknown,**tops}
 class Bot:
     def __init__(self,store=None):
         self.store=store or Store(); self.sessions={}
@@ -75,7 +116,7 @@ class Bot:
                     out=tr(s,f"Блюда «{x['dish']} {extra}» в меню нет. Могу предложить другие варианты из меню.\n","Мұндай нұсқа мәзірде жоқ. Мәзірдегі басқасын ұсына аламын.\n")+out
             return out
     def _reply(self,sid,msg,now):
-        msg=msg.strip()[:1500]; s=self.sessions.setdefault(sid,self.fresh())
+        msg=msg.strip()[:1500]; s=self.sessions.setdefault(sid,self.fresh()); s["last_msg"]=mask(msg)
         if not msg: return tr(s,"Напишите, что хотите заказать.","Не тапсырыс бергіңіз келеді?")
         # Preserve language on short confirmations, amounts, addresses.
         if language(msg)=="kk": s["lang"]="kk"
@@ -105,7 +146,7 @@ class Bot:
         food_too=any(k in x for k in ("dish","cuisine","restaurant","budget","people","kids"))
         if x.get("ingredient_check"):
             # Kept only for the operator; digits removed so no phone or card can be stored.
-            s["ingredient_note"]=re.sub(r"\d+","#",msg)[:120]
+            s["ingredient_note"]=mask(msg)
         if x.get("ingredient_check") and food_too:
             self.store.event("operator","ingredient_check"); s["warn"]=True
         elif x.get("ingredient_check"):
@@ -121,7 +162,7 @@ class Bot:
         if stage in ("discover","done") and wanted and not any(k in x for k in ("dish","cuisine","restaurant","kids")):
             w=wanted.group(1)
             if not w.startswith(("есть","куша","поес","покуш","зака","пере","поуж","пооб","позав","чего","вкус","сытн","недо","деше","горя","легк","нему","что","дво","тро","чтоб")) and not any(w[:5] in clean(i["name"]+" "+i["category"]) for i in MENU):
-                self.store.event("miss","unknown_dish")
+                self.store.event("miss","unknown_dish"); self.store.event("unknown",s["last_msg"])
                 return tr(s,f"«{w}» в меню группы не нашёл. Есть, например, пицца, плов, бешбармак, донер и роллы. Что подобрать?","Бұл тағам мәзірде жоқ. Палау, бешбармақ, донер немесе роллдан таңдайсыз ба?")
         if x.get("repeat"):
             last=self.store.last(sid)
@@ -149,11 +190,23 @@ class Bot:
             if c in ("бюджет","бюджетти"):
                 p.pop("budget",None); s["stage"]="budget"
                 return tr(s,"Какой новый бюджет в тенге?","Жаңа бюджетіңіз қанша теңге?")
+        if stage in ("discover","offer","people","budget","spicy"):
+            found=wanted_dishes(msg)
+            if len(found)>=2: return self.several(s,found,x,now)
+            if x.get("spicy") is True and not any(k in x for k in ("dish","restaurant","budget")) and re.search(r"какую|какой|какая|где|есть ли|что выбрать|посовет|хочу",c):
+                forget_old(p,{"cuisine":1,"spicy":1}); s["cart"]={}; return self.spicy_guide(s)
+            if x.get("kids") and not any(k in x for k in ("people","budget","dish","restaurant")) and stage in ("discover","offer"):
+                forget_old(p,{"kids":1}); p["kids"]=True; p.pop("people",None); p.pop("budget",None); s.update(cart={},stage="people",made=False)
+                names=", ".join(sorted({i["restaurant"] for i in MENU if i["category"]=="Детское меню"}))
+                return tr(s,f"Да, детское меню есть: {names}.\nНа сколько детей и какой бюджет? Например: «2 ребёнка, 8000».",f"Иә, балалар мәзірі бар: {names}.\nНеше бала және бюджет қанша? Мысалы: «2 бала, 8000».")
         # A clear new food preference can modify a still-unconfirmed basket.
-        revise=stage in ("offer","addon","mode","zone","time","confirm") and any(k in x for k in ("dish","restaurant","cuisine","budget","people","spicy","kids")) and not (stage=="addon" and answer(msg) is not None)
+        revise=stage in ("offer","addon","mode","zone","time","confirm") and any(k in x for k in ("dish","restaurant","cuisine","budget","people","spicy","kids","meal")) and not (stage=="addon" and answer(msg) is not None)
         if revise:
             old_spicy=p.get("spicy")
             s.update(stage="discover",cart={},upsell_done=False); stage="discover"
+        if (s.get("made") and stage in ("discover","budget") or stage=="people" and len(clean(msg))>6) and not x and not advice and not s.get("wait_change") and answer(msg) is None and not re.search(r"друг|еще|баска|что нибудь",c):
+            self.store.event("miss","unrecognized"); self.store.event("unknown",s["last_msg"])
+            return tr(s,"Не понял. Напишите блюдо или кухню, например «плов» или «что-нибудь острое».","Түсінбедім. Тағамды немесе асхананы жазыңыз.")
         # Once a basket is offered, use only order fields; no untrusted prices.
         if stage in ("discover","people","budget","spicy"):
             # Detect specific exact menu names, prioritizing longest match.
@@ -164,20 +217,27 @@ class Bot:
                 found=[i for i in named if len(clean(i["name"]))==longest and (not x.get("restaurant") or i["restaurant"]==x["restaurant"])]
                 if len(found)==1: x["exact"]=found[0]["id"]; x["restaurant"]=found[0]["restaurant"]; x.pop("dish",None); x.pop("cuisine",None)
             if stage=="discover" and not x and c in ("привет","здравствуйте","салам","салем","hello","hi"): return self.greet(s)
-            if (revise or s.get("failed")) and any(k in x for k in ("dish","restaurant","cuisine")):
-                for k in ("exact","dish","modifier"): p.pop(k,None)
-                if "restaurant" not in x: p.pop("restaurant",None)
+            if s.get("made"):
+                forget_old(p,x)
+                # A brand new wish must not inherit old head count or money; "а ..." is a follow-up.
+                if ("dish" in x or "meal" in x or re.search(r"хочу|хотим|хочется|что нибудь",c)) and not re.match(r"(а|тогда|лучше|замени) ",c):
+                    for k in ("people","budget"):
+                        if k not in x: p.pop(k,None)
             # Explicit unknown restaurant safeguard (common foreign restaurant names).
             if re.search(r"макдоналдс|mcdonald|burger king|бургер кинг|kfc|кфс|старбакс|starbucks|пицца хат",norm(msg)):
                 self.store.event("miss","restaurant")
                 return tr(s,"Такого ресторана в группе MK Family нет. Есть Wok Point, Taksim Fast Food, Friday, NAN Cakes&Bakes, AFSONA, Afsona Family, Sarqyt и Traveler's Coffee. Какой выбрать?","Бұл мейрамхана MK Family тобында жоқ. Қай асхананы таңдаймыз: азиялық, қазақ, түрік немесе еуропалық?")
             for k,v in x.items():
-                if k not in ("attack","repeat","restricted","ingredient_check"): p[k]=v
+                if k not in ("attack","repeat","restricted","ingredient_check","am"): p[k]=v
+            if stage=="spicy" and "meal" in x and "spicy" not in p: p["spicy"]="any"
             # Free-text query with no recognized cuisine/dish is not treated as an exact match.
-            if stage=="discover" and not any(k in p for k in ("dish","exact","cuisine","restaurant","budget","people","kids")):
+            if stage=="discover" and not any(k in p for k in ("dish","exact","cuisine","restaurant","budget","people","kids","meal")):
                 if not advice and c not in ("да","ок","тамак керек","тамак","хочу есть","хочу кушать","еда","поесть","есть","что нибудь"):
-                    self.store.event("miss","unrecognized")
+                    self.store.event("miss","unrecognized"); self.store.event("unknown",s["last_msg"])
                     return tr(s,"Не нашёл точного совпадения в меню. Могу подобрать реальное блюдо: какую кухню хотите, например азиатскую или казахскую?","Мәзірден нақты сәйкестік таппадым. Қай асхананы қалайсыз: азиялық па, қазақ па?")
+            if not p.get("people") and not p.get("exact") and any(k in p for k in ("dish","meal","cuisine")):
+                shown=self.options(s)
+                if shown: return shown
             if p.get("dish") or p.get("exact") or p.get("restaurant"):
                 plans,closed,count=recommend(dict(p,people=p.get("people",1)),now)
                 if not count or not plans:
@@ -191,12 +251,13 @@ class Bot:
             if not p.get("budget"):
                 s["stage"]="budget"; return tr(s,"Какой общий бюджет в тенге?","Жалпы бюджетіңіз қанша теңге?")
             # Ask spiciness only when request has no other specific food constraints.
-            if "spicy" not in p and not any(k in p for k in ("cuisine","dish","exact","restaurant","kids")):
-                s["stage"]="spicy"; return tr(s,"Острое или неострое?","Ащы ма, ащы емес пе?")
+            if "spicy" not in p and not any(k in p for k in ("cuisine","dish","exact","restaurant","kids","meal")):
+                s["stage"]="spicy"; return tr(s,"Острое или неострое? И это на завтрак, обед, ужин или перекус?","Ащы ма, ащы емес пе? Таңғы, түскі, кешкі ас әлде жеңіл тамақ па?")
             return self.offer(s,now)
         # Copy only validated checkout fields from natural text.
         if stage in ("mode","zone","payment") and stage not in x:
             x.update(choose(msg,stage))
+        if "time" in x: p["am"]=bool(x.get("am"))
         for k in ("mode","zone","payment","time","minutes","nearest"):
             if k in x:
                 if k=="mode" and p.get(k)!=x[k]: s.pop("slot",None)
@@ -258,12 +319,68 @@ class Bot:
             if not x: return tr(s,"Подтвердите заказ: «да» или «нет».","Тапсырысты растаңыз: «иә» немесе «жоқ».")
         return self.checkout(s,now)
 
-    def greet(self,s): return tr(s,"Сәлем! Я виртуальный помощник MK Family. Напишите кухню, число людей и общий бюджет. Например: «азиатское на двоих до 7000 ₸».","Сәлем! MK Family көмекшісімін. Асхананы, адам санын және жалпы бюджетті жазыңыз. Мысалы: «екі адамға 7000 теңгеге дейін».")
+    def greet(self,s): return tr(s,"Сәлем! Что бы вы хотели?","Сәлем! Не қалайсыз?")
+
+    def options(self,s):
+        """Show real dishes first, then ask for people and budget."""
+        p=s["params"]; blocks=[]
+        for rest in RESTAURANTS:
+            if p.get("restaurant") and rest!=p["restaurant"]: continue
+            xs=candidates(rest,p)
+            if p.get("dish"): xs=[i for i in xs if i["category"]!="Детское меню" or p.get("kids")]
+            if p.get("cuisine") and not p.get("dish") and not p.get("restaurant") and rest not in CUISINE_RESTS.get(p["cuisine"],[]): continue
+            if p.get("budget"): xs=[i for i in xs if i["price_kzt"]<=p["budget"]]
+            if not xs: continue
+            xs=sorted(xs,key=lambda i:("онигири" in norm(i["name"]),i["price_kzt"]))[:3]
+            blocks.append(rest+":\n"+"\n".join(f"• {i['name']} — {money(i['price_kzt'])}" for i in xs))
+            if len(blocks)==3: break
+        if not blocks: return None
+        tip={"донер":"К донеру можно взять айран или колу.","плов":"К плову хорошо подойдёт чай.","бургер":"К бургеру можно взять колу.","пицца":"К пицце можно взять напиток."}.get(p.get("dish"),"")
+        s["stage"]="people"; s["made"]=False
+        return tr(s,"Вот что есть:","Мәзірде бар:")+"\n"+"\n".join(blocks)+("\n"+tr(s,tip,"Сусын да ұсына аламын.") if tip else "")+"\n"+tr(s,"На сколько человек и какой бюджет? Например: «2 человека, 8000».","Неше адам және бюджет қанша? Мысалы: «2 адам, 8000».")
+
+    def spicy_guide(self,s):
+        blocks=[]
+        for rest,r in RESTAURANTS.items():
+            xs=[i for i in candidates(rest,{"spicy":True}) if not side(i)]
+            if xs: blocks.append((len(xs),f"{rest} ({r['cuisine']}):\n"+"\n".join(f"• {i['name']} — {money(i['price_kzt'])}" for i in xs[:2])))
+        blocks=[b for _,b in sorted(blocks,key=lambda v:-v[0])[:3]]
+        s["params"]["spicy"]=True; s["stage"]="people"; s["made"]=False
+        return tr(s,"Острое есть здесь:","Ащы тағамдар:")+"\n"+"\n".join(blocks)+"\n"+tr(s,"Какой ресторан выбираете? Напишите ещё число людей и бюджет.","Қайсысын таңдайсыз? Адам саны мен бюджетті де жазыңыз.")
+
+    def several(self,s,found,x,now):
+        p=s["params"]
+        forget_old(p,{"dish":1,**{k:x[k] for k in ("people","budget","spicy") if k in x}})
+        p.pop("dish",None)
+        for k in ("people","budget","spicy"):
+            if k in x: p[k]=x[k]
+            elif k!="spicy": p.pop(k,None)
+        qty=p.get("people",1)
+        named={r for r in found.values() if r}
+        rests=[r for r in RESTAURANTS if (not named or named=={r}) and all(find_items(d,r,p) for d in found)]
+        if rests:
+            rest=min(rests,key=lambda r:(not earliest(r,now,"pickup",True),sum(find_items(d,r,p)[0]["price_kzt"] for d in found)))
+            cart={find_items(d,rest,p)[0]["id"]:qty for d in found}
+            if not earliest(rest,now,"pickup",True):
+                return tr(s,f"{rest} сейчас закрыт или не успеет приготовить заказ.",f"{rest} қазір жабық.")
+            s.update(restaurant=rest,cart=cart,stage="offer",failed=False,made=True)
+            over=p.get("budget") is not None and price(cart)>p["budget"]
+            return tr(s,f"Всё это есть в {rest}:",f"Барлығы {rest} мәзірінде бар:")+"\n"+cart_lines(cart)+"\n"+tr(s,"Итого за блюда: ","Тағам бағасы: ")+money(price(cart))+("\n"+tr(s,"Это выше вашего бюджета.","Бұл бюджеттен жоғары.") if over else "")+"\n"+tr(s,"Оформляем?","Рәсімдейміз бе?")
+        lines=[]; missing=[]
+        for d,r in found.items():
+            xs=find_items(d,r,p)
+            if xs: lines.append(f"• {d}: {xs[0]['restaurant']} — {xs[0]['name']}, {money(xs[0]['price_kzt'])}")
+            else: missing.append(d+(f" в {r}" if r else ""))
+        s.update(stage="discover",cart={})
+        out=tr(s,("Один заказ собирается из одного ресторана. Вот что нашёл:" if missing else "Один заказ собирается из одного ресторана, а это разные:"),"Бір тапсырыс бір мейрамханадан жиналады:")+"\n"+"\n".join(lines)
+        if missing: out+="\n"+tr(s,"Нет в меню: ","Мәзірде жоқ: ")+", ".join(missing)
+        return out+"\n"+tr(s,"С чего начнём? Напишите, например, «плов из Афсоны», а второе оформим отдельным заказом.","Қайсысынан бастаймыз? Екіншісін бөлек тапсырыспен рәсімдейміз.")
+
     def offer(self,s,now):
         p=s["params"]; plans,closed,count=recommend(p,now)
-        s["stage"]="discover"; s["failed"]=True
+        s["stage"]="discover"; s["failed"]=True; s["made"]=True
         if not count:
-            self.store.event("miss","dish_or_preference")
+            self.store.event("miss","dish_or_preference"); self.store.event("unknown",s.get("last_msg",""))
             alt_p={k:v for k,v in p.items() if k not in ("exact","modifier","restaurant")}
             alt,_,_=recommend(alt_p,now)
             if not alt:
@@ -277,8 +394,8 @@ class Bot:
             return tr(s,"Сейчас подходящие рестораны закрыты или не успеют приготовить заказ.","Қазір сәйкес мейрамханалар жабық немесе дайындап үлгермейді.")+("\n"+closed[0][1]+": "+fmt_time(closed[0][0],now,s["lang"]) if closed else "")
         plan=plans[0]
         if not plan["fits"]:
-            self.store.event("miss","budget")
-            return tr(s,f"На {p['people']} чел. запрошенного бюджета не хватает. Самый доступный найденный вариант:",f"{p['people']} адамға бюджет жетпейді. Ең арзан табылған нұсқа:")+"\n"+plan["restaurant"]+"\n"+cart_lines(plan["cart"])+"\n"+money(plan["total"])+"\n"+tr(s,"Увеличить бюджет или изменить пожелания?","Бюджетті өзгертеміз бе, әлде басқа тағам таңдаймыз ба?")
+            self.store.event("miss","budget"); s["stage"]="budget"
+            return tr(s,f"Так не получится: на {p['people']} чел. бюджета {money(p['budget'])} не хватает. Самый дешёвый вариант:",f"{p['people']} адамға бюджет жетпейді. Ең арзан табылған нұсқа:")+"\n"+plan["restaurant"]+"\n"+cart_lines(plan["cart"])+"\n"+money(plan["total"])+"\n"+tr(s,"Увеличить бюджет или изменить пожелания?","Бюджетті өзгертеміз бе, әлде басқа тағам таңдаймыз ба?")
         s["restaurant"]=plan["restaurant"];s["cart"]=plan["cart"];s["stage"]="offer"; s["failed"]=False
         self.store.event("search",p.get("cuisine") or p.get("dish") or "без предпочтения")
         r=RESTAURANTS[s["restaurant"]]
@@ -314,6 +431,8 @@ class Bot:
             if requested is None:
                 s["stage"]="time";return tr(s,"На какое время? Ближайшее — ","Қай уақытта? Ең жақыны — ")+fmt_time(earliest_slot[0],now,s["lang"])+tr(s,". Напишите время или «ближайшее».",". Уақытты немесе «ең жақын» деп жазыңыз.")
             b=ready_at(rest,now,p["mode"],requested)
+            if not b and requested.hour<12 and not p.get("am") and ready_at(rest,now,p["mode"],requested+timedelta(hours=12)):
+                requested+=timedelta(hours=12); b=ready_at(rest,now,p["mode"],requested)
             if not b:
                 s.pop("slot",None);s["stage"]="time"
                 return tr(s,"К этому времени не успеем: минимум 60 минут и только в рабочие часы. Ближайшее — ","Бұл уақытта үлгермейміз: кемінде 60 минут және жұмыс уақытында. Ең жақыны — ")+fmt_time(earliest_slot[0],now,s["lang"])+tr(s,". Выберите время."," Уақытты таңдаңыз.")

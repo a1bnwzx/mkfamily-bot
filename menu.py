@@ -90,7 +90,7 @@ def servings(x):
 def matches(x,dish,modifier=None):
     n=norm(x["name"]); c=norm(x["category"])
     synonyms={"роллы":("ролл", "японская кухня"),"пицца":("пицц",),"плов":("плов","пилав","палау"),"бешбармак":("бешбармак","бесбармак"),"вок":("вок","воккер"),"кофе":("кофе","капучино","латте","американо","эспрессо"),"торт":("торт",),"суп":("суп","сорпа","шорпа","шурпа"),"десерт":("десерт","пахлава"),"том ям":("том ям","том-ям")}
-    return any(t in n or (dish!="пицца" and t in c) or (dish=="пицца" and c=="пицца") for t in synonyms.get(dish,(dish,))) and (not modifier or modifier in text(x))
+    return any(t in n or (dish not in ("пицца","донер") and t in c) or (dish=="пицца" and c=="пицца") for t in synonyms.get(dish,(dish,))) and (not modifier or modifier in text(x))
 def eligible(x,p):
     if x["id"] in p.get("skip",()): return False
     if p.get("spicy") is False and spicy(x): return False
@@ -104,7 +104,9 @@ def eligible(x,p):
     return True
 def candidates(rest,p):
     xs=[x for x in MENU if x["restaurant"]==rest and eligible(x,p)]
-    if not (p.get("dish") or p.get("exact")):
+    if p.get("meal")=="snack" and not (p.get("dish") or p.get("exact")):
+        xs=[x for x in xs if re.search("закуск|выпечк|снек|круассан|сэндвич|дурум|тесто",norm(x["category"]))]
+    elif not (p.get("dish") or p.get("exact")):
         if p.get("cuisine")=="breakfast": xs=[x for x in xs if "завтрак" in norm(x["category"])]
         elif p.get("cuisine")=="coffee": xs=[x for x in xs if re.search("десерт|напит|завтрак",norm(x["category"]))]
         else: xs=[x for x in xs if not side(x) and x["category"]!="Блюда на компанию"]
