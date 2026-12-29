@@ -191,7 +191,7 @@ class Bot:
                     out=tr(s,f"Блюда «{x['dish']} {extra}» в меню нет. Могу предложить другие варианты из меню.\n","Мұндай нұсқа мәзірде жоқ. Мәзірдегі басқасын ұсына аламын.\n")+out
             return greet+out
     def _reply(self,sid,msg,now):
-        msg=fix_typos(msg.strip()[:1500]); s=self.sessions.setdefault(sid,self.fresh()); s["last_msg"]=mask(msg)
+        msg=fix_typos(msg.strip()[:1500]); s=self.sessions.setdefault(sid,self.fresh()); s["last_msg"]=mask(msg); s["last_proposal"]=s.pop("proposal",None)
         if not msg: return tr(s,"Напишите, что хотите заказать.","Не тапсырыс бергіңіз келеді?")
         # Preserve language on short confirmations, amounts, addresses.
         if language(msg)=="kk": s["lang"]="kk"
@@ -334,7 +334,7 @@ class Bot:
                 found=[i for i in named if len(clean(i["name"]))==longest and (not x.get("restaurant") or i["restaurant"]==x["restaurant"])]
                 if len(found)==1: x["exact"]=found[0]["id"]; x["restaurant"]=found[0]["restaurant"]; x.pop("dish",None); x.pop("cuisine",None)
             if stage=="discover" and not x and c in ("пр","прив","хай","привет","здравствуйте","салам","салем","hello","hi"): return self.greet(s)
-            if s.get("made"):
+            if s.get("made") or any(k in x for k in ("dish","cuisine","kids")):
                 forget_old(p,x)
                 # A brand new wish must not inherit old head count or money; "а ..." is a follow-up.
                 if ("dish" in x or "meal" in x or re.search(r"хочу|хотим|хочется|что нибудь",c)) and not re.match(r"(а|тогда|лучше|замени) ",c):
@@ -664,8 +664,8 @@ class Bot:
         if stage in ("done","address") or any(k in x for k in ("attack","restricted","ingredient_check","repeat")): return None
         if s.get("group") or re.search(r"взросл|дет|реб",c): return None
         # A yes to a cheaper or alternative set that the bot has just shown.
-        if s.get("proposal") and answer(msg) is True:
-            s["cart"]=s.pop("proposal"); return self.basket(s,[])
+        if s.get("last_proposal") and answer(msg) is True:
+            s["cart"]=s.pop("last_proposal"); return self.basket(s,[])
         if s["cart"] and s.get("listing") and stage=="offer":
             if re.fullmatch(r"(нет )?(это )?(все|всё|ничего|хватит|достаточно|нет|неа|болды|жок|ок|окей|ok|хорошо|ладно|норм|оформляем|оформить|оформляй|офармляем)( спасибо| пожалуйста| больше)?",c):
                 s["listing"]=False; s["upsell_done"]=True; return self.checkout(s,now)
@@ -707,6 +707,7 @@ class Bot:
 
     def offer(self,s,now):
         p=s["params"]; plans,closed,count=recommend(p,now)
+        s["listing"]=False; s["upsell_done"]=False; s.pop("proposal",None)
         s["stage"]="discover"; s["failed"]=True; s["made"]=True
         if not count:
             self.store.event("miss","dish_or_preference"); self.store.event("unknown",s.get("last_msg",""))
