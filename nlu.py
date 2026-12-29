@@ -85,8 +85,14 @@ def extract(text, expecting=None):
     for dish,aliases in DISHES.items():
         if any_of(s,aliases): out["dish"]=dish; break
     if re.search(r"ананас",s) and out.get("dish")=="пицца": out["modifier"]="ананас"
-    for label,pattern in (("курица",r"с куриц|из куриц|курин|тауыкпен"),("говядина",r"с говядин|из говядин|сиыр ети"),("баранина",r"с баран|из баран"),("рыба",r"с рыб|из рыб|балыкпен")):
-        if re.search(pattern,s): out["protein"]=label; break
+    # "без куриного мяса" must remove chicken, never request it.
+    excluded=[]; positive=s
+    for label,stem in (("курица",r"(?:кур[иы]\w*|чикен\w*|тауык\w*)"),("говядина",r"(?:говя\w*|сиыр\w*)"),("баранина",r"(?:баран\w*|кой ети\w*)"),("конина",r"(?:конин\w*|жылкы\w*)"),("рыба",r"(?:рыб\w*|балык\w*)")):
+        neg=r"(?:\bбез|\bкроме|не (?:ем|хочу|надо)) "+stem+r"(?: мяса)?|"+stem+r"(?:сыз|сиз)\b|"+stem+r" (?:жок|болмасын)"
+        if re.search(neg,positive): excluded.append(label); positive=re.sub(neg," ",positive)
+    for label,pattern in (("курица",r"с куриц|из куриц|курин|тауыкпен"),("говядина",r"с говядин|из говядин|сиыр ети"),("баранина",r"с баран|из баран"),("рыба",r"с рыб|из рыб|с лосос|из лосос|с семг|из семг|балыкпен")):
+        if re.search(pattern,positive): out["protein"]=label; break
+    if excluded: out["exclude"]=excluded; out["ingredient_check"]=True
     if any_of(s,("детск","ребен","ребён","бала")): out["kids"]=True
     if any_of(s,("достав","жеткиз","курьер")): out["mode"]="delivery"
     if any_of(s,("самовывоз","сам заберу","заберем","заберу","алып кет","озим алам")): out["mode"]="pickup"

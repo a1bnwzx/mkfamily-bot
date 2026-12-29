@@ -99,6 +99,8 @@ def eligible(x,p):
     if p.get("exact") and x["id"]!=p["exact"]: return False
     if p.get("dish") and not matches(x,p["dish"],p.get("modifier")): return False
     if p.get("protein") and p["protein"] not in protein_tags(x): return False
+    bad=p.get("exclude",())
+    if bad and (set(bad)&set(protein_tags(x)) or ("курица" in bad and re.search(r"кур|чикен|тавук|товук|тауык|цыпл|крылыш",text(x)))): return False
     return True
 def candidates(rest,p):
     xs=[x for x in MENU if x["restaurant"]==rest and eligible(x,p)]
@@ -112,10 +114,10 @@ def candidates(rest,p):
             national=[x for x in xs if re.search("бешбармак|бесбармак|куырдак",norm(x["name"])) and "киргиз" not in norm(x["name"])]
             xs=national or xs
     return sorted(xs,key=lambda x:(x["price_kzt"],x["id"]))
-KNOWN_AFTER=("предел","бюджет","достав","собой","самовыв","город","пригор","друз","семь","сем","дет","реб","колой","кола","чаем","соус","напит","час","минут","вечер","обед","ужин","завтр","ресторан","двои","трои","одног","компан","афсон","сарк","вок","таксим","фрайд","нан","тревел","мейрам","девят","восем","деся","середи","течен","район","офис","гости","дом","школ","работ","тенге","тысяч","налич","карт","каспи","острым","острого")
+KNOWN_AFTER=("меню","баран","говя","кури","куриц","конин","рыб","семг","мяс","предел","бюджет","достав","собой","самовыв","город","пригор","друз","семь","сем","дет","реб","колой","кола","чаем","соус","напит","час","минут","вечер","обед","ужин","завтр","ресторан","двои","трои","одног","компан","афсон","сарк","вок","таксим","фрайд","нан","тревел","мейрам","девят","восем","деся","середи","течен","район","офис","гости","дом","школ","работ","тенге","тысяч","налич","карт","каспи","острым","острого")
 def missing_variant(msg,dish):
     """'шашлык в кленовом сиропе' -> 'в кленовом сиропе' if no such dish of that kind exists."""
-    m=re.search(r"\b(?:в|во|с|со|под)\s+([а-я]{3,})(?:\s+([а-я]{3,}))?",norm(msg))
+    m=re.search(r"\b(?:в|во|с|со|под|из)\s+([а-я]{3,})(?:\s+([а-я]{3,}))?",norm(msg))
     if not m or m.group(1).startswith(KNOWN_AFTER): return None
     pool=" ".join(text(x) for x in MENU if matches(x,dish))
     words=[w for w in m.groups() if w and not w.startswith(KNOWN_AFTER+("на","до","для","без","или","мне","нам","пожал"))]
