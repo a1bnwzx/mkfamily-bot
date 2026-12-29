@@ -56,6 +56,34 @@ def meta_incoming(data):
                 sid=hmac.new(META_SECRET.encode(),sender.encode(),hashlib.sha256).hexdigest()[:32]
                 msg=m.get("text",{}).get("body","")
                 meta_send(sender,BOT.reply(sid,msg) if msg else "Пожалуйста, отправьте текстовое сообщение.")
+# 360dialog WhatsApp sandbox: one env variable (D360_API_KEY) is enough.
+D360_KEY=os.getenv("D360_API_KEY","").strip()
+D360_BASE=os.getenv("D360_BASE","https://waba-sandbox.360dialog.io").rstrip("/")
+PUBLIC_URL=(os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL","")).rstrip("/")
+# Only 360dialog learns this address, so strangers cannot post fake messages.
+D360_PATH="/webhook/360/"+hmac.new(D360_KEY.encode(),b"hook",hashlib.sha256).hexdigest()[:32]
+def d360_call(path,body):
+    req=urllib.request.Request(D360_BASE+path,json.dumps(body).encode(),{"D360-API-KEY":D360_KEY,"Content-Type":"application/json"})
+    with urllib.request.urlopen(req,timeout=15) as r: r.read()
+def d360_register():
+    if not PUBLIC_URL: return print("WhatsApp: no public address, webhook not set",flush=True)
+    try: d360_call("/v1/configs/webhook",{"url":PUBLIC_URL+D360_PATH}); print("WhatsApp: CONNECTED (360dialog sandbox)",flush=True)
+    except Exception as e: print("WhatsApp: ERROR",getattr(e,"code",type(e).__name__),flush=True)
+def d360_answer(field,sender,msg):
+    sid=hmac.new(D360_KEY.encode(),sender.encode(),hashlib.sha256).hexdigest()[:32]
+    try:
+        reply=BOT.reply(sid,msg) if msg else "Пожалуйста, отправьте текстовое сообщение."
+        d360_call("/v1/messages",{"messaging_product":"whatsapp","recipient_type":"individual",field:sender,"type":"text","text":{"body":reply[:4000]}})
+        print("WhatsApp: answered",flush=True)  # no numbers or message text in logs
+    except Exception as e: print("WhatsApp: send failed",getattr(e,"code",type(e).__name__),flush=True)
+def d360_incoming(data):
+    for entry in data.get("entry",[]):
+        for change in entry.get("changes",[]):
+            for m in change.get("value",{}).get("messages",[]):
+                if m.get("id") in SEEN: continue
+                SEEN.add(m.get("id"))
+                field,sender=("to",m["from"]) if m.get("from") else ("recipient",m.get("from_user_id",""))
+                if sender: threading.Thread(target=d360_answer,args=(field,sender,m.get("text",{}).get("body","")),daemon=True).start()
 class Handler(BaseHTTPRequestHandler):
     server_version="MK-AI/1.0"
     def log_message(self,fmt,*args):
@@ -95,6 +123,9 @@ class Handler(BaseHTTPRequestHandler):
             if n<1 or n>64000: return self.send({"error":"Invalid request size"},400)
             raw=self.rfile.read(n)
             path=urlsplit(self.path).path
+            if D360_KEY and hmac.compare_digest(path.encode(),D360_PATH.encode()):
+                d360_incoming(json.loads(raw.decode("utf-8")))
+                return self.send({"ok":True})
             if path=="/webhook/meta":
                 if not (META_TOKEN and META_PHONE and META_SECRET): return self.send({"error":"Disabled"},403)
                 expected="sha256="+hmac.new(META_SECRET.encode(),raw,hashlib.sha256).hexdigest()
@@ -136,6 +167,7 @@ if __name__=="__main__":
     server=ThreadingHTTPServer((HOST,PORT),Handler)
     if HOST in ("127.0.0.1","localhost") and os.getenv("OPEN_BROWSER","1")=="1":
         threading.Timer(0.8,lambda: webbrowser.open(f"http://localhost:{PORT}")).start()
+    if D360_KEY: threading.Timer(3,d360_register).start()
     try: server.serve_forever()
     except KeyboardInterrupt: print("\nServer stopped.")
     finally: server.server_close()
