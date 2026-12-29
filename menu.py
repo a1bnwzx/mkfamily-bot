@@ -33,6 +33,23 @@ def windows(rest,now,mode):
                     st,en=max(start,ds),min(end,de)
                     if st<en: yield st,en,b
             else: yield start,end,b
+def rests_of(cart): return list(dict.fromkeys(ITEMS[k]["restaurant"] for k in cart))
+def part(cart,rest): return {k:v for k,v in cart.items() if ITEMS[k]["restaurant"]==rest}
+def earliest_all(cart,now,mode,require_open=False):
+    """Earliest time when every restaurant in the cart can have its part ready."""
+    t=None
+    for r in rests_of(cart):
+        e=earliest(r,now,mode,require_open)
+        if not e: return None
+        t=e[0] if t is None else max(t,e[0])
+    return (t,None) if t and ready_all(cart,now,mode,t) else None
+def ready_all(cart,now,mode,requested):
+    found=[]
+    for r in rests_of(cart):
+        b=ready_at(r,now,mode,requested)
+        if not b: return None
+        found.append(b)
+    return found
 def is_open(rest,now,mode=None):
     return any(a<=now<z for a,z,_ in windows(rest,now,mode))
 def earliest(rest,now,mode,require_open=False):
@@ -90,6 +107,7 @@ def servings(x):
 def matches(x,dish,modifier=None):
     n=norm(x["name"]); c=norm(x["category"])
     synonyms={"роллы":("ролл", "японская кухня"),"пицца":("пицц",),"плов":("плов","пилав","палау"),"бешбармак":("бешбармак","бесбармак"),"вок":("вок","воккер"),"кофе":("кофе","капучино","латте","американо","эспрессо"),"торт":("торт",),"суп":("суп","сорпа","шорпа","шурпа"),"десерт":("десерт","пахлава"),"том ям":("том ям","том-ям")}
+    if dish=="вок": return bool(re.search(r"\bвок|воккер",n+" "+c))  # not "авокадо"
     return any(t in n or (dish not in ("пицца","донер") and t in c) or (dish=="пицца" and c=="пицца") for t in synonyms.get(dish,(dish,))) and (not modifier or modifier in text(x))
 def eligible(x,p):
     if x["id"] in p.get("skip",()): return False
@@ -196,3 +214,7 @@ def addon(cart,rest,p):
 def fee(cart,zone):
     threshold=DELIVERY["free_from_suburb_kzt"] if zone=="suburb" else DELIVERY["free_from_city_kzt"]
     return (0 if price(cart)>=threshold else DELIVERY["courier_from_kzt"]),threshold
+
+def fee_total(cart,zone):
+    """Every restaurant delivers separately, so the free-delivery limit applies to each part."""
+    return sum(fee(part(cart,r),zone)[0] for r in rests_of(cart))
